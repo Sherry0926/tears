@@ -2,11 +2,11 @@
 
 ## Release targets
 
-Tears tracks the newest stable Java and Bedrock releases through separate,
-version-gated protocol adapters. At the time this document was written the
-tracked targets are Java 26.4 and Bedrock 26.63. A target is only marked
-supported after login, play, persistence and vanilla-behaviour conformance
-tests pass; preview and snapshot protocols are opt-in experimental builds.
+Tears supports Minecraft Java and Bedrock Edition **1.21.11 and above** through
+separate, version-gated protocol adapters. A version is only marked supported
+after login, play, persistence and vanilla-behaviour conformance tests pass;
+preview and snapshot protocols are opt-in experimental builds. Newer versions
+are added after validation, rather than being claimed automatically.
 
 ## Performance: region ownership scheduler
 

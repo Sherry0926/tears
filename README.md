@@ -1,6 +1,6 @@
 # tears
 
-Tears is an in-progress, high-performance **Rust** server core for Minecraft: Java and Bedrock Edition, with a planned Java Bukkit compatibility bridge.
+Tears is an in-progress, high-performance **Rust** server core for Minecraft: Java and Bedrock Edition **1.21.11 and above**, with a planned Java Bukkit compatibility bridge.
 
 > Status: foundation stage. This repository does not yet run a playable Minecraft server or claim universal Bukkit-plugin compatibility.
 
