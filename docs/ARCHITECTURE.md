@@ -2,7 +2,7 @@
 
 ## Scope of the first milestone
 
-Tears targets Minecraft: Java Edition **1.21.1**. The current source tree is a tested foundation, not yet a playable server: packet framing primitives, tick-budget reporting and bounded work admission.
+Tears uses version-gated Java and Bedrock protocol adapters. The current source tree is a tested foundation, not yet a playable server: packet framing primitives, tick-budget reporting and bounded work admission.
 
 ## Runtime boundaries
 
