@@ -17,3 +17,6 @@ path = "fuzz_targets/varint_frame.rs"
 test = false
 doc = false
 bench = false
+
+# cargo-fuzz projects are independent of the parent Cargo workspace.
+[workspace]

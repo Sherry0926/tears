@@ -21,11 +21,13 @@ bounded cross-region mailboxes, and an explicit simulation budget that favours
 player interaction over background work. These are design targets, not current
 implementation claims.
 
-- Dynamic region split/merge responds to player density and measured tick cost.
-- An adaptive work budget reserves CPU for player simulation before chunk
+- Dynamic region split/merge would respond to player density and measured tick
+  cost.
+- An adaptive work budget would reserve CPU for player simulation before chunk
   generation, compression and disk flushing.
-- Cross-region messages are bounded and coalesced; overload lowers view
-  distance or defers non-critical work rather than allocating without limit.
+- Cross-region messages would be bounded and coalesced; overload would lower
+  view distance or defer non-critical work rather than allocating without
+  limit.
 - The release process is planned to publish p50/p95/p99 MSPT, queue depth,
   allocation rate and simulation-distance benchmark results against a fixed
   scenario suite.
