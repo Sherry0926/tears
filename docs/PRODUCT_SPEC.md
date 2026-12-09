@@ -2,36 +2,40 @@
 
 ## Release targets
 
-Tears supports Minecraft Java and Bedrock Edition **1.21.11 and above** through
-separate, version-gated protocol adapters. A version is only marked supported
+Tears supports Minecraft Java Edition **1.21.11 and above** through
+version-gated protocol adapters. A version is only marked supported
 after login, play, persistence and vanilla-behaviour conformance tests pass;
 preview and snapshot protocols are opt-in experimental builds. Newer versions
 are added after validation, rather than being claimed automatically.
 
-## Performance: region ownership scheduler
+## Performance: region ownership scheduler (design goal)
 
-The core innovation is a **region ownership scheduler**. Instead of one global
-tick thread or unrestricted parallel mutation, each active world region has one
-owner for the duration of a tick. Independent regions tick concurrently; an
-entity crossing a border transfers through a deterministic mailbox at the next
-tick boundary. This preserves a reproducible vanilla order within a region
-while using all available cores.
+Tears plans a region ownership scheduler, informed by Folia's regionised
+ticking model. Instead of one global tick thread or unrestricted parallel
+mutation, each active world region would have one owner for the duration of a
+tick. Independent regions could tick concurrently; an entity crossing a border
+would transfer through a deterministic mailbox at the next tick boundary.
+
+The intended distinction is adaptive region split/merge based on measured cost,
+bounded cross-region mailboxes, and an explicit simulation budget that favours
+player interaction over background work. These are design targets, not current
+implementation claims.
 
 - Dynamic region split/merge responds to player density and measured tick cost.
 - An adaptive work budget reserves CPU for player simulation before chunk
   generation, compression and disk flushing.
 - Cross-region messages are bounded and coalesced; overload lowers view
   distance or defers non-critical work rather than allocating without limit.
-- Every release publishes p50/p95/p99 MSPT, queue depth, allocation rate and
-  simulation-distance benchmark results against a fixed scenario suite.
+- The release process is planned to publish p50/p95/p99 MSPT, queue depth,
+  allocation rate and simulation-distance benchmark results against a fixed
+  scenario suite.
 
 The Bukkit bridge presents its required main-thread event ordering. Plugins do
 not receive unrestricted concurrent world mutation.
 
 ## Compatibility
 
-Java and Bedrock use separate transport and packet codecs but share a
-version-neutral simulation API. A capability table selects protocol features;
+Java uses version-gated packet codecs. A capability table selects protocol features;
 unsupported packets fail closed with a clear disconnect reason. Vanilla
 mechanics are regression-tested with golden tick traces, deterministic seeds,
 and differential tests against selected vanilla behaviours.
@@ -51,8 +55,8 @@ and differential tests against selected vanilla behaviours.
 
 ## Flexibility
 
-All optional systems are feature-gated in `tears.toml`: Bedrock listener,
-metrics endpoint, bridge, worlds, generation, compression, experimental
+All optional systems are feature-gated in `tears.toml`: metrics endpoint,
+bridge, worlds, generation, compression, experimental
 protocols, and each performance policy. The configuration validator rejects
 unsafe combinations and emits the effective configuration at startup.
 

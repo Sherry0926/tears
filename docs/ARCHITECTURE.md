@@ -2,7 +2,7 @@
 
 ## Scope of the first milestone
 
-Tears uses version-gated Java and Bedrock protocol adapters for version 1.21.11 and above. The current source tree is a tested foundation, not yet a playable server: packet framing primitives, tick-budget reporting and bounded work admission.
+Tears uses version-gated Java protocol adapters for version 1.21.11 and above. The current source tree is a tested foundation, not yet a playable server: packet framing primitives, tick-budget reporting and bounded work admission.
 
 ## Runtime boundaries
 

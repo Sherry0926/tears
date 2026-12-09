@@ -8,7 +8,7 @@ fn main() {
     let packet_limits = PacketLimits::default();
     let background_jobs: WorkQueue<()> = WorkQueue::new(256);
     let mut clock = TickClock::new(tick_budget);
-    println!("Tears 0.1.0 — Minecraft Java 1.21.1 foundation");
+    println!("Tears 0.1.0 — Minecraft Java 1.21.11 foundation");
     println!("tick budget: {} ms", duration_ms(tick_budget));
     println!("packet limit: {} bytes", packet_limits.max_packet_bytes);
     let report = clock.finish(clock.begin());
