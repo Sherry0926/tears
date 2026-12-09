@@ -1,0 +1,6 @@
+{
+  "name": "tears-bot-tests",
+  "private": true,
+  "description": "Protocol-level join test for Tears using mineflayer",
+  "dependencies": { "mineflayer": "*", "minecraft-protocol": "*" }
+}

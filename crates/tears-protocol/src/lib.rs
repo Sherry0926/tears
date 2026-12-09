@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+pub mod wire;
+
 /// Maximum number of bytes allowed by Minecraft's signed 32-bit `VarInt`.
 pub const MAX_VAR_INT_BYTES: usize = 5;
 

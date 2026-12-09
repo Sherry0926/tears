@@ -2,7 +2,7 @@
 
 ## Scope of the first milestone
 
-Tears uses version-gated Java protocol adapters for version 1.21.11 and above. The current source tree is a tested foundation, not yet a playable server: packet framing primitives, tick-budget reporting and bounded work admission.
+Tears uses version-gated Java protocol adapters for version 1.21.11 and above. The current tree is an M1 prototype: bounded wire primitives, a `tokio` connection state machine (handshake, status, offline login, configuration, flat-world play) and tick-budget reporting. It is checked with bot clients only.
 
 ## Runtime boundaries
 

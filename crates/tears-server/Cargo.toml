@@ -9,6 +9,11 @@ repository.workspace = true
 [dependencies]
 tears-core = { path = "../tears-core" }
 tears-protocol = { path = "../tears-protocol" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
+md-5 = "0.10"
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [lints]
 workspace = true
