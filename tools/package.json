@@ -1,0 +1,6 @@
+{
+  "name": "tears-tools",
+  "private": true,
+  "description": "Generators for Tears data tables",
+  "dependencies": { "minecraft-data": "*" }
+}

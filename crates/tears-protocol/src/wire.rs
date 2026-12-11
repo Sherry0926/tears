@@ -38,6 +38,48 @@ impl From<VarIntError> for WireError {
     }
 }
 
+/// The least significant byte of `v`; callers have already masked the value.
+fn low_byte(v: u16) -> u8 {
+    v.to_le_bytes()[0]
+}
+
+/// Encodes `text` as Java's modified UTF-8, cut to at most 65535 bytes on a
+/// character boundary.
+///
+/// It differs from UTF-8 in two ways: U+0000 is `C0 80`, and characters above
+/// U+FFFF are written as a surrogate pair of two 3-byte sequences.
+#[must_use]
+pub fn modified_utf8(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut units = [0_u16; 2];
+    for ch in text.chars() {
+        let before = out.len();
+        if ch == '\0' {
+            out.extend_from_slice(&[0xc0, 0x80]);
+        } else {
+            for &unit in ch.encode_utf16(&mut units).iter() {
+                match unit {
+                    0x01..=0x7f => out.push(low_byte(unit)),
+                    0x80..=0x7ff => {
+                        out.push(0xc0 | low_byte(unit >> 6));
+                        out.push(0x80 | low_byte(unit & 0x3f));
+                    }
+                    _ => {
+                        out.push(0xe0 | low_byte(unit >> 12));
+                        out.push(0x80 | low_byte((unit >> 6) & 0x3f));
+                        out.push(0x80 | low_byte(unit & 0x3f));
+                    }
+                }
+            }
+        }
+        if out.len() > usize::from(u16::MAX) {
+            out.truncate(before);
+            break;
+        }
+    }
+    out
+}
+
 /// Zero-copy cursor over one packet body.
 #[derive(Debug)]
 pub struct Reader<'a> {
@@ -296,11 +338,14 @@ impl Writer {
     }
 
     /// Writes a network-NBT text component `{text: "..."}` (1.20.2+ nameless root).
+    ///
+    /// NBT strings are *modified* UTF-8 with a `u16` length, so the text is
+    /// re-encoded and truncated on a character boundary if it would not fit.
     pub fn text_component(&mut self, text: &str) -> &mut Self {
+        let encoded = modified_utf8(text);
+        let len = u16::try_from(encoded.len()).unwrap_or(u16::MAX); // already cut to fit
         // TAG_Compound, then TAG_String "text", then TAG_End.
-        let len = u16::try_from(text.len()).unwrap_or(u16::MAX);
-        let body = &text.as_bytes()[..usize::from(len)];
-        self.u8(10).u8(8).u16(4).bytes(b"text").u16(len).bytes(body).u8(0)
+        self.u8(10).u8(8).u16(4).bytes(b"text").u16(len).bytes(&encoded).u8(0)
     }
 
     /// Wraps the written body in a length-prefixed frame with packet `id`.
@@ -350,6 +395,23 @@ mod tests {
         let bytes = [3, 0xff, 0xff, 0xff];
         assert_eq!(Reader::new(&bytes).string(16), Err(WireError::BadUtf8));
         assert_eq!(Reader::new(&[0xff; 5]).var_i32(), Err(WireError::VarInt(VarIntError::TooLong)));
+    }
+
+    #[test]
+    fn modified_utf8_matches_java() {
+        assert_eq!(modified_utf8("a\0é"), [b'a', 0xc0, 0x80, 0xc3, 0xa9]);
+        // U+1F600 is the surrogate pair D83D DE00, each written as 3 bytes.
+        assert_eq!(modified_utf8("😀"), [0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80]);
+        // For BMP text without NUL it equals plain UTF-8.
+        assert_eq!(modified_utf8("你好"), "你好".as_bytes());
+    }
+
+    #[test]
+    fn modified_utf8_truncates_on_a_character_boundary() {
+        let long = "你".repeat(30_000); // 90_000 bytes
+        let out = modified_utf8(&long);
+        assert!(u16::try_from(out.len()).is_ok());
+        assert_eq!(out.len() % 3, 0);
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+pub mod compress;
 pub mod wire;
 
 /// Maximum number of bytes allowed by Minecraft's signed 32-bit `VarInt`.

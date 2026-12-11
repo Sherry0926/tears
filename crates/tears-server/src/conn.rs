@@ -7,15 +7,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use md5::{Digest, Md5};
+use tears_protocol::compress::{build_frame, open_payload};
 use tears_protocol::wire::{Reader, WireError, Writer};
 use tears_protocol::{FrameError, PacketLimits, VarIntError, read_frame};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::{Instant, interval, timeout};
+use tokio::time::timeout;
 use tracing::{debug, info};
 
+use crate::play;
 use crate::registries::REGISTRIES;
-use crate::{Config, world};
+use crate::state::Player;
+pub use crate::state::Shared;
 
 /// Minecraft Java 1.21.11 protocol version.
 pub const PROTOCOL_VERSION: i32 = 774;
@@ -24,40 +27,15 @@ pub const VERSION_NAME: &str = "1.21.11";
 
 /// Serverbound packets are small; anything larger is hostile or broken.
 const LIMITS: PacketLimits = PacketLimits { max_packet_bytes: 32 * 1024 };
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
-const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(10);
+pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Largest decompressed serverbound packet.
+const MAX_UNCOMPRESSED: usize = 128 * 1024;
 
-/// State shared by all connections.
-#[derive(Debug)]
-pub struct Shared {
-    /// Server settings.
-    pub config: Config,
-    /// Players currently in the play state.
-    pub online: AtomicUsize,
-    /// The chunk body shared by every chunk.
-    pub chunk_body: Vec<u8>,
-    /// Source of entity ids.
-    pub next_entity: AtomicUsize,
-}
-
-impl Shared {
-    /// Builds shared state, encoding the flat chunk once.
-    #[must_use]
-    pub fn new(config: Config) -> Arc<Self> {
-        Arc::new(Self {
-            config,
-            online: AtomicUsize::new(0),
-            chunk_body: world::chunk_body(),
-            next_entity: AtomicUsize::new(1),
-        })
-    }
-}
-
-fn invalid(msg: impl Into<String>) -> io::Error {
+pub(crate) fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-fn wire(e: &WireError) -> io::Error {
+pub(crate) fn wire(e: &WireError) -> io::Error {
     invalid(e.to_string())
 }
 
@@ -95,20 +73,27 @@ fn valid_username(name: &str) -> bool {
     (1..=16).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-struct Conn {
+pub(crate) struct Conn {
     stream: TcpStream,
     buf: Vec<u8>,
+    /// `Some(n)` once `set_compression` has been sent: packets of `n` bytes or more are deflated.
+    threshold: Option<usize>,
 }
 
 impl Conn {
-    async fn read_packet(&mut self) -> io::Result<(i32, Vec<u8>)> {
+    pub(crate) async fn read_packet(&mut self) -> io::Result<(i32, Vec<u8>)> {
         loop {
             match read_frame(&self.buf, LIMITS) {
                 Ok((payload, used)) => {
-                    let mut r = Reader::new(payload);
-                    let id = r.var_i32().map_err(|e| wire(&e))?;
-                    let body = payload[payload.len() - r.remaining()..].to_vec();
+                    let packet = match self.threshold {
+                        Some(t) => open_payload(payload, t, MAX_UNCOMPRESSED)
+                            .map_err(|e| invalid(e.to_string()))?,
+                        None => payload.to_vec(),
+                    };
                     self.buf.drain(..used);
+                    let mut r = Reader::new(&packet);
+                    let id = r.var_i32().map_err(|e| wire(&e))?;
+                    let body = packet[packet.len() - r.remaining()..].to_vec();
                     return Ok((id, body));
                 }
                 Err(FrameError::Incomplete | FrameError::Length(VarIntError::Incomplete)) => {}
@@ -123,8 +108,8 @@ impl Conn {
         }
     }
 
-    async fn send(&mut self, id: i32, body: &[u8]) -> io::Result<()> {
-        self.stream.write_all(&Writer::frame(id, body)).await
+    pub(crate) async fn send(&mut self, id: i32, body: &[u8]) -> io::Result<()> {
+        self.stream.write_all(&build_frame(id, body, self.threshold)).await
     }
 }
 
@@ -135,7 +120,7 @@ impl Conn {
 /// Returns the I/O or protocol error that ended the connection.
 pub async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    let mut c = Conn { stream, buf: Vec::with_capacity(1024) };
+    let mut c = Conn { stream, buf: Vec::with_capacity(1024), threshold: None };
 
     let (id, body) = c.read_packet().await?;
     if id != 0x00 {
@@ -217,9 +202,37 @@ async fn login(c: &mut Conn, shared: &Arc<Shared>, protocol: i32) -> io::Result<
 
 async fn session(c: &mut Conn, shared: &Arc<Shared>, name: &str) -> io::Result<()> {
     let uuid = offline_uuid(name);
+    let entity = i32::try_from(shared.next_entity.fetch_add(1, Ordering::Relaxed))
+        .map_err(|_| invalid("entity id overflow"))?;
+    let me = Arc::new(Player { entity, uuid, name: name.to_owned() });
+
+    // Subscribe before joining the roster so no other player's join is missed.
+    let events = shared.subscribe();
+    let Some(roster) = shared.add_player(Arc::clone(&me)) else {
+        return login_disconnect(c, "You are already logged in").await;
+    };
+    let result = join(c, shared, &me, events, roster).await;
+    shared.remove_player(uuid);
+    info!(player = name, "left");
+    result
+}
+
+async fn join(
+    c: &mut Conn,
+    shared: &Arc<Shared>,
+    me: &Arc<Player>,
+    events: tokio::sync::broadcast::Receiver<crate::state::Event>,
+    roster: Vec<Arc<Player>>,
+) -> io::Result<()> {
+    if let Some(t) = shared.config.compression_threshold {
+        let mut w = Writer::new();
+        w.var_len(t);
+        c.send(0x03, &w.into_inner()).await?; // sent uncompressed, then it applies
+        c.threshold = Some(t);
+    }
 
     let mut w = Writer::new();
-    w.bytes(&uuid).string(name).var_i32(0);
+    w.bytes(&me.uuid).string(&me.name).var_i32(0);
     c.send(0x02, &w.into_inner()).await?;
     loop {
         let (id, _) = c.read_packet().await?;
@@ -232,10 +245,8 @@ async fn session(c: &mut Conn, shared: &Arc<Shared>, name: &str) -> io::Result<(
     }
 
     configuration(c).await?;
-    info!(player = name, "joined");
-    let result = play(c, shared).await;
-    info!(player = name, "left");
-    result
+    info!(player = %me.name, "joined");
+    play::run(c, shared, me, events, roster).await
 }
 
 async fn configuration(c: &mut Conn) -> io::Result<()> {
@@ -264,9 +275,7 @@ async fn configuration(c: &mut Conn) -> io::Result<()> {
     let mut w = Writer::new();
     w.var_i32(1).string("minecraft:vanilla");
     c.send(0x0c, &w.into_inner()).await?;
-    let mut w = Writer::new();
-    w.var_i32(0); // no tags yet
-    c.send(0x0d, &w.into_inner()).await?;
+    c.send(0x0d, &crate::tags::update_tags_body()).await?;
     c.send(0x03, &[]).await?;
 
     loop {
@@ -275,119 +284,6 @@ async fn configuration(c: &mut Conn) -> io::Result<()> {
             0x03 => return Ok(()),
             0x00 | 0x02 | 0x04 | 0x05 | 0x07 => {}
             _ => return Err(invalid("unexpected configuration packet")),
-        }
-    }
-}
-
-const SPAWN: (f64, f64, f64) = (0.5, world::SURFACE_Y as f64 + 1.0, 0.5);
-
-fn pack_position(x: i32, y: i32, z: i32) -> i64 {
-    let (x, y, z) = (i64::from(x) & 0x3ff_ffff, i64::from(y) & 0xfff, i64::from(z) & 0x3ff_ffff);
-    (x << 38) | (z << 12) | y
-}
-
-async fn play(c: &mut Conn, shared: &Arc<Shared>) -> io::Result<()> {
-    let cfg = &shared.config;
-    let entity = i32::try_from(shared.next_entity.fetch_add(1, Ordering::Relaxed))
-        .map_err(|_| invalid("entity id overflow"))?;
-
-    // login
-    let mut w = Writer::new();
-    w.i32(entity).bool(false).var_i32(1).string("minecraft:overworld");
-    w.var_len(cfg.max_players)
-        .var_i32(i32::from(cfg.view_distance))
-        .var_i32(i32::from(cfg.view_distance));
-    w.bool(false).bool(true).bool(false);
-    // SpawnInfo
-    w.var_i32(0).string("minecraft:overworld").i64(0).i8(1).u8(0xff).bool(false).bool(true);
-    w.bool(false).var_i32(0).var_i32(-63);
-    w.bool(false); // enforcesSecureChat
-    c.send(0x30, &w.into_inner()).await?;
-
-    // abilities: creative-style flags (invulnerable | allow flying), default speeds
-    let mut w = Writer::new();
-    w.u8(0x01 | 0x04).f32(0.05).f32(0.1);
-    c.send(0x3e, &w.into_inner()).await?;
-
-    // position (teleport id 1)
-    let mut w = Writer::new();
-    w.var_i32(1).f64(SPAWN.0).f64(SPAWN.1).f64(SPAWN.2).f64(0.0).f64(0.0).f64(0.0);
-    w.f32(0.0).f32(0.0).u32(0);
-    c.send(0x46, &w.into_inner()).await?;
-
-    // spawn position
-    let mut w = Writer::new();
-    w.string("minecraft:overworld")
-        .i64(pack_position(0, world::SURFACE_Y + 1, 0))
-        .f32(0.0)
-        .f32(0.0);
-    c.send(0x5f, &w.into_inner()).await?;
-
-    // time
-    let mut w = Writer::new();
-    w.i64(0).i64(6000).bool(false);
-    c.send(0x6f, &w.into_inner()).await?;
-
-    // health: clients treat the first update as "the player exists"
-    let mut w = Writer::new();
-    w.f32(20.0).var_i32(20).f32(5.0);
-    c.send(0x66, &w.into_inner()).await?;
-
-    // "start waiting for level chunks"
-    let mut w = Writer::new();
-    w.u8(13).f32(0.0);
-    c.send(0x26, &w.into_inner()).await?;
-
-    let mut w = Writer::new();
-    w.var_i32(0).var_i32(0);
-    c.send(0x5c, &w.into_inner()).await?;
-
-    c.send(0x0c, &[]).await?; // chunk batch start
-    let radius = i32::from(cfg.view_distance);
-    let mut count = 0;
-    let mut packet = Vec::with_capacity(8 + shared.chunk_body.len());
-    for cx in -radius..=radius {
-        for cz in -radius..=radius {
-            packet.clear();
-            packet.extend_from_slice(&cx.to_be_bytes());
-            packet.extend_from_slice(&cz.to_be_bytes());
-            packet.extend_from_slice(&shared.chunk_body);
-            c.send(0x2c, &packet).await?;
-            count += 1;
-        }
-    }
-    let mut w = Writer::new();
-    w.var_i32(count);
-    c.send(0x0b, &w.into_inner()).await?;
-
-    // Keep-alive loop. Other serverbound packets are read and ignored in M1.
-    let mut tick = interval(KEEP_ALIVE_EVERY);
-    tick.tick().await;
-    let mut pending: Option<(i64, Instant)> = None;
-    let mut counter = 0_i64;
-    loop {
-        tokio::select! {
-            _ = tick.tick() => {
-                if pending.is_some_and(|(_, at)| at.elapsed() > READ_TIMEOUT) {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "keep-alive timeout"));
-                }
-                counter += 1;
-                let mut w = Writer::new();
-                w.i64(counter);
-                c.send(0x2b, &w.into_inner()).await?;
-                pending.get_or_insert((counter, Instant::now()));
-            }
-            packet = c.read_packet() => {
-                let (id, body) = packet?;
-                if id == 0x1b {
-                    let got = Reader::new(&body).i64().map_err(|e| wire(&e))?;
-                    if pending.is_some_and(|(sent, _)| sent == got) {
-                        pending = None;
-                    }
-                } else {
-                    debug!(id, "ignored serverbound play packet");
-                }
-            }
         }
     }
 }
@@ -443,11 +339,5 @@ mod tests {
         assert!(!valid_username(""));
         assert!(!valid_username("seventeen_chars_ab"));
         assert!(!valid_username("bad name"));
-    }
-
-    #[test]
-    fn position_packing_matches_vanilla() {
-        assert_eq!(pack_position(0, -60, 0), 0xfc4);
-        assert_eq!(pack_position(1, 0, 0), 1 << 38);
     }
 }

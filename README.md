@@ -4,21 +4,27 @@ Tears is an in-progress, high-performance **Rust** server core for Minecraft: Ja
 
 > Status: **M1 prototype**. Tears accepts connections, answers server-list pings, logs players in (offline mode) and sends them into a fixed flat world. This is verified only with the `mineflayer` bot library, **not with the official Minecraft client**. There is no plugin support, no world saving, no gameplay and no performance claim yet.
 
-### What M1 does and does not do
+### What works and what does not
 
-| Works (tested with bots) | Not yet |
+| Works (tested with bots; a real 1.21.11 client joins) | Not yet |
 | --- | --- |
-| Handshake, status ping, offline-mode login for protocol 774 (1.21.11) | Online-mode authentication, encryption, compression |
-| Configuration phase with keys-only registries (client uses its built-in `minecraft:core` pack) | Tags, real registry data, chat, commands |
-| Flat world chunks (bedrock/dirt/dirt/grass), keep-alive | Movement handling, blocks, entities, other players |
+| Handshake, status ping, offline-mode login for protocol 774 (1.21.11) | Online-mode authentication, encryption |
+| Packet compression (threshold 256) with decompression-bomb limits | Real registry data, `game_event` / POI tags |
+| Configuration with keys-only registries and generated 1.21.11 tags (`tools/gen_tags.js`) | Commands, signed chat |
+| Flat world; chunks stream in and out as you move | Placing/breaking blocks, saving the world |
+| Player list, chat with a rate limit, join/leave updates | Seeing other players in the world (entities), gameplay |
+| Movement validation (finite, in bounds, max 64 blocks per packet) | Real anti-cheat, physics |
 | Packet size, string length, connection and player caps | Bukkit bridge, benchmarks, persistence |
 
-Known caveat: `mineflayer` cannot read keys-only registries, so the bot test (`tests/bots/join.js`) supplies the overworld dimension height locally. The server's own output is unaffected by that shim.
+There is no performance claim yet. Chunk packets are compressed per player; caching or
+sharing that work is a planned optimization, to be measured before it is claimed.
 
-The Rust core will own networking, protocol validation, world simulation, storage and observability. Bukkit plugins are JVM JARs, so they will run through a Java bridge rather than pretending that native Rust can execute them directly.
+Known caveats:
 
-See [the architecture document](docs/ARCHITECTURE.md) for the compatibility roadmap and performance rules.
-See the [product specification](docs/PRODUCT_SPEC.md) for the multi-threaded scheduling design, version policy, security model, configuration surface, and plugin contract.
+- `mineflayer` cannot read keys-only registries, so the bot tests supply the overworld
+  dimension height locally. The server's own output is unaffected.
+- NBT text (chat) is written as Java's modified UTF-8. The bot library decodes it as plain
+  UTF-8, so emoji look garbled to bots; this is checked by a unit test, not by the bots.
 
 ## Development
 
@@ -35,7 +41,8 @@ Bot join test (needs Node.js):
 ```powershell
 cd tests/bots
 npm install
-node join.js 25599                   # with the server running on that port
+node join.js 25599                   # join, blocks, status ping
+node play.js 25599                   # player list, chat, movement, chunk streaming
 ```
 
 ## License
