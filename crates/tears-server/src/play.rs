@@ -391,7 +391,7 @@ mod tests {
         let mut s = Streamer::new(2);
         let Delta { load, unload } = s.move_to((0, 0));
         assert_eq!(load.len(), 25);
-        assert!(unload.is_empty());
+        assert_eq!(unload, Vec::<ChunkPos>::new());
         assert_eq!(load[0], (0, 0));
         assert_eq!(s.len(), 25);
     }
