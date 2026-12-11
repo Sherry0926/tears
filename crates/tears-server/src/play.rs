@@ -12,6 +12,7 @@ use tokio::time::{Instant, interval};
 use tracing::{debug, info, warn};
 
 use crate::conn::{Conn, READ_TIMEOUT, invalid, wire};
+use crate::interact::{self, Ctx, Interaction, pack_position};
 use crate::state::{Event, Player, Shared};
 
 const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(10);
@@ -89,6 +90,12 @@ impl Streamer {
         Delta { load, unload }
     }
 
+    /// Whether the client currently holds this chunk.
+    #[must_use]
+    pub fn contains(&self, chunk: ChunkPos) -> bool {
+        self.loaded.contains(&chunk)
+    }
+
     /// Number of chunks currently held.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -150,11 +157,6 @@ pub fn too_fast(from: (f64, f64), to: (f64, f64)) -> bool {
     (to.0 - from.0).hypot(to.1 - from.1) > MAX_STEP
 }
 
-fn pack_position(x: i32, y: i32, z: i32) -> i64 {
-    let (x, y, z) = (i64::from(x) & 0x3ff_ffff, i64::from(y) & 0xfff, i64::from(z) & 0x3ff_ffff);
-    (x << 38) | (z << 12) | y
-}
-
 fn player_info_body(players: &[Arc<Player>]) -> Vec<u8> {
     // add_player | update_game_mode | update_listed | update_latency
     let mut w = Writer::new();
@@ -198,12 +200,94 @@ async fn send_chunks(
         scratch.clear();
         scratch.extend_from_slice(&x.to_be_bytes());
         scratch.extend_from_slice(&z.to_be_bytes());
-        scratch.extend_from_slice(&shared.chunk_body);
+        let head = shared.world().chunk_head(x, z);
+        scratch.extend_from_slice(&head);
+        scratch.extend_from_slice(&shared.light_tail);
         c.send(0x2c, scratch).await?;
     }
     let mut w = Writer::new();
     w.var_len(load.len());
     c.send(0x0b, &w.into_inner()).await
+}
+
+fn chunk_of_block(v: i32) -> i32 {
+    crate::world::chunk_coord(v)
+}
+
+async fn send_block(c: &mut Conn, at: interact::BlockPos, state: u16) -> io::Result<()> {
+    let mut w = Writer::new();
+    w.i64(pack_position(at.0, at.1, at.2)).var_i32(i32::from(state));
+    c.send(0x08, &w.into_inner()).await
+}
+
+/// Handles `block_dig` (0x28) and `block_place` (0x3f).
+///
+/// Whatever happens, the client is told the real state of the block it touched and the
+/// sequence number is acknowledged, so a refused edit is undone on its screen.
+async fn block_action(
+    c: &mut Conn,
+    ctx: &Ctx<'_>,
+    inter: &mut Interaction,
+    id: i32,
+    body: &[u8],
+) -> io::Result<()> {
+    let bad = |e: tears_protocol::wire::WireError| wire(&e);
+    let mut r = Reader::new(body);
+    let now = Instant::now();
+    let (touched, sequence) = if id == 0x28 {
+        let status = r.var_i32().map_err(bad)?;
+        let at = interact::unpack_position(r.i64().map_err(bad)?);
+        let _face = r.i8().map_err(bad)?;
+        let sequence = r.var_i32().map_err(bad)?;
+        // 0 = started digging (instant in creative), 1 = cancelled, 2 = finished.
+        match status {
+            0 => (Some(interact::apply_break(ctx, inter, at, now)), sequence),
+            1 | 2 => (None, sequence),
+            _ => return Ok(()), // dropping items and similar: nothing to acknowledge
+        }
+    } else {
+        let hand = r.var_i32().map_err(bad)?;
+        let at = interact::unpack_position(r.i64().map_err(bad)?);
+        let face = r.var_i32().map_err(bad)?;
+        for _ in 0..3 {
+            r.f32().map_err(bad)?; // cursor position inside the block
+        }
+        let _inside = r.bool().map_err(bad)?;
+        let _border = r.bool().map_err(bad)?;
+        let sequence = r.var_i32().map_err(bad)?;
+        let touched = (hand == 0).then(|| interact::apply_place(ctx, inter, at, face, now));
+        (touched, sequence)
+    };
+    if let Some((x, y, z)) = touched {
+        let state = ctx.shared.world().get(x, y, z);
+        if let Some(state) = state {
+            send_block(c, (x, y, z), state).await?;
+        }
+    }
+    let mut w = Writer::new();
+    w.var_i32(sequence);
+    c.send(0x04, &w.into_inner()).await
+}
+
+/// Forwards one server event to this client.
+async fn on_event(c: &mut Conn, me: &Player, stream: &Streamer, event: Event) -> io::Result<()> {
+    match event {
+        Event::Join(p) if p.uuid != me.uuid => {
+            c.send(0x44, &player_info_body(std::slice::from_ref(&p))).await
+        }
+        Event::Leave(uuid) if uuid != me.uuid => {
+            let mut w = Writer::new();
+            w.var_i32(1).bytes(&uuid);
+            c.send(0x43, &w.into_inner()).await
+        }
+        Event::Chat(line) => system_chat(c, &line).await,
+        Event::Block { origin, x, y, z, state }
+            if origin != me.entity && stream.contains((chunk_of_block(x), chunk_of_block(z))) =>
+        {
+            send_block(c, (x, y, z), state).await
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Sends everything a client needs to appear in the world, up to the first chunks.
@@ -280,11 +364,12 @@ pub(crate) async fn run(
     let mut w = Writer::new();
     w.var_i32(center.0).var_i32(center.1);
     c.send(0x5c, &w.into_inner()).await?;
-    let mut scratch = Vec::with_capacity(8 + shared.chunk_body.len());
+    let mut scratch = Vec::with_capacity(64 * 1024);
     let delta = stream.move_to(center);
     send_chunks(c, shared, &delta, &mut scratch).await?;
 
-    let mut last = (SPAWN.0, SPAWN.2);
+    let mut pos = SPAWN;
+    let mut inter = Interaction::new();
     let mut chat_limit = RateLimit::new(5, Duration::from_secs(3));
     let mut tick = interval(KEEP_ALIVE_EVERY);
     tick.tick().await;
@@ -304,17 +389,10 @@ pub(crate) async fn run(
                 pending.get_or_insert((counter, Instant::now()));
             }
             event = events.recv() => match event {
-                Ok(Event::Join(p)) if p.uuid != me.uuid => {
-                    c.send(0x44, &player_info_body(std::slice::from_ref(&p))).await?;
+                Ok(event) => on_event(c, me, &stream, event).await?,
+                Err(RecvError::Lagged(n)) => {
+                    warn!(player = %me.name, missed = n, "event queue overflowed");
                 }
-                Ok(Event::Leave(uuid)) if uuid != me.uuid => {
-                    let mut w = Writer::new();
-                    w.var_i32(1).bytes(&uuid);
-                    c.send(0x43, &w.into_inner()).await?;
-                }
-                Ok(Event::Chat(line)) => system_chat(c, &line).await?,
-                Ok(_) => {}
-                Err(RecvError::Lagged(n)) => warn!(player = %me.name, missed = n, "event queue overflowed"),
                 Err(RecvError::Closed) => return Ok(()),
             },
             packet = c.read_packet() => {
@@ -333,13 +411,13 @@ pub(crate) async fn run(
                             r.f64().map_err(|e| wire(&e))?,
                             r.f64().map_err(|e| wire(&e))?,
                         );
-                        let Some((x, _, z)) = sane_position(x, y, z) else {
+                        let Some((x, y, z)) = sane_position(x, y, z) else {
                             return Err(invalid("non-finite or out-of-range position"));
                         };
-                        if too_fast(last, (x, z)) {
+                        if too_fast((pos.0, pos.2), (x, z)) {
                             return kick(c, "Moved too quickly").await;
                         }
-                        last = (x, z);
+                        pos = (x, y, z);
                         let now = (chunk_of(x), chunk_of(z));
                         if now != center {
                             center = now;
@@ -361,6 +439,17 @@ pub(crate) async fn run(
                         } else {
                             system_chat(c, "You are sending messages too quickly.").await?;
                         }
+                    }
+                    0x34 => {
+                        let slot = Reader::new(&body).i16().map_err(|e| wire(&e))?;
+                        if !inter.select(slot) {
+                            return Err(invalid("bad hotbar slot"));
+                        }
+                    }
+                    0x37 => inter.creative_slot(&body).map_err(|e| wire(&e))?,
+                    0x28 | 0x3f => {
+                        let ctx = Ctx { shared, me, loaded: &stream, pos };
+                        block_action(c, &ctx, &mut inter, id, &body).await?;
                     }
                     0x06 | 0x07 => system_chat(c, "Commands are not implemented yet.").await?,
                     _ => debug!(id, "ignored serverbound play packet"),
@@ -444,11 +533,5 @@ mod tests {
         assert!(sane_position(3.1e7, 0.0, 0.0).is_none());
         assert!(!too_fast((0.0, 0.0), (10.0, 10.0)));
         assert!(too_fast((0.0, 0.0), (100.0, 0.0)));
-    }
-
-    #[test]
-    fn position_packing_matches_vanilla() {
-        assert_eq!(pack_position(0, -60, 0), 0xfc4);
-        assert_eq!(pack_position(1, 0, 0), 1 << 38);
     }
 }

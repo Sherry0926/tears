@@ -165,6 +165,15 @@ impl<'a> Reader<'a> {
         Ok(u16::from_be_bytes(self.array()?))
     }
 
+    /// Reads a big-endian `i16`.
+    ///
+    /// # Errors
+    ///
+    /// Fails at end of packet.
+    pub fn i16(&mut self) -> Result<i16, WireError> {
+        Ok(i16::from_be_bytes(self.array()?))
+    }
+
     /// Reads a big-endian `i32`.
     ///
     /// # Errors

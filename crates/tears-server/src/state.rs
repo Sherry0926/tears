@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::broadcast;
 
-use crate::{Config, world};
+use crate::Config;
+use crate::world::{self, World};
 
 /// A player who has finished joining.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +28,19 @@ pub enum Event {
     Leave([u8; 16]),
     /// A chat line, already formatted for display.
     Chat(Arc<str>),
+    /// A block changed. `origin` is the entity id of the player who caused it.
+    Block {
+        /// Entity id of the player who made the edit.
+        origin: i32,
+        /// Block X.
+        x: i32,
+        /// Block Y.
+        y: i32,
+        /// Block Z.
+        z: i32,
+        /// New block state id.
+        state: u16,
+    },
 }
 
 /// State shared by all connections.
@@ -36,8 +50,9 @@ pub struct Shared {
     pub config: Config,
     /// Players currently reserved or in the play state (for the player cap).
     pub online: AtomicUsize,
-    /// The chunk body shared by every chunk.
-    pub chunk_body: Vec<u8>,
+    /// The light data that ends every chunk packet.
+    pub light_tail: Vec<u8>,
+    world: Mutex<World>,
     /// Source of entity ids.
     pub next_entity: AtomicUsize,
     players: Mutex<Vec<Arc<Player>>>,
@@ -52,11 +67,18 @@ impl Shared {
         Arc::new(Self {
             config,
             online: AtomicUsize::new(0),
-            chunk_body: world::chunk_body(),
+            light_tail: world::light_tail(),
+            world: Mutex::new(World::new()),
             next_entity: AtomicUsize::new(1),
             players: Mutex::new(Vec::new()),
             events,
         })
+    }
+
+    /// Locks the world. Keep the guard short: no `.await` while holding it.
+    pub fn world(&self) -> MutexGuard<'_, World> {
+        // Edits are applied atomically per block, so a poisoned lock is still consistent.
+        self.world.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn players(&self) -> MutexGuard<'_, Vec<Arc<Player>>> {
@@ -95,6 +117,11 @@ impl Shared {
     /// Sends a chat line to everyone.
     pub fn broadcast_chat(&self, line: &str) {
         let _ = self.events.send(Event::Chat(line.into()));
+    }
+
+    /// Tells every connection that a block changed.
+    pub fn announce_block(&self, origin: i32, x: i32, y: i32, z: i32, state: u16) {
+        let _ = self.events.send(Event::Block { origin, x, y, z, state });
     }
 
     /// Number of players in the play state.

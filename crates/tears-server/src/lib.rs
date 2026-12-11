@@ -1,6 +1,8 @@
 //! Tears server runtime: networking, login state machine and the flat world.
 
+pub mod blocks_data;
 pub mod conn;
+pub mod interact;
 pub mod play;
 pub mod registries;
 pub mod state;
